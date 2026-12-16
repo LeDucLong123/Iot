@@ -1,42 +1,40 @@
 #include <Arduino.h>
+
 #include "config.h"
 #include "gas_manager.h"
 #include "mqtt_manager.h"
 
-static bool isLeaking = false;
+namespace
+{
+    bool gasLeaking = false;
+} // namespace
 
 void initGas()
 {
     pinMode(GAS_SENSOR_PIN, INPUT);
-    Serial.println("Gas Manager Initialized. Sensor=4");
+    Serial.printf("[Gas] MQ sensor initialized (GPIO=%u)\n", GAS_SENSOR_PIN);
 }
 
 void gasLoop()
 {
-    // Đọc trạng thái cảm biến Gas (MQ-2/MQ-5 thường xuất mức LOW khi có khí gas)
-    bool gasDetected = (digitalRead(GAS_SENSOR_PIN) == LOW);
+    // MQ-2 / MQ-5 digital output triggers LOW when gas concentration exceeds threshold
+    const bool gasDetected = (digitalRead(GAS_SENSOR_PIN) == LOW);
 
-    if (gasDetected)
+    if (gasDetected && !gasLeaking)
     {
-        if (!isLeaking)
-        {
-            isLeaking = true;
-            Serial.println("[Gas Manager] Gas detected! DANGER!");
-            publishGasState(true);
-        }
+        gasLeaking = true;
+        Serial.println("[Gas] Gas leak detected -> DANGER");
+        publishGasState(true);
     }
-    else
+    else if (!gasDetected && gasLeaking)
     {
-        if (isLeaking)
-        {
-            isLeaking = false;
-            Serial.println("[Gas Manager] Gas cleared. Safe.");
-            publishGasState(false);
-        }
+        gasLeaking = false;
+        Serial.println("[Gas] Gas level normalized -> SAFE");
+        publishGasState(false);
     }
 }
 
 bool isGasLeakingState()
 {
-    return isLeaking;
+    return gasLeaking;
 }

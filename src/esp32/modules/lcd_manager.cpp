@@ -1,83 +1,92 @@
 #include <Arduino.h>
 #include <LiquidCrystal_I2C.h>
 #include <time.h>
+#include <stdio.h>
 
+#include "config.h"
 #include "lcd_manager.h"
 #include "dht_manager.h"
 
-// Địa chỉ I2C 0x27, kích thước 16 cột 2 dòng
-static LiquidCrystal_I2C lcd(0x27, 16, 2);
+namespace
+{
+    constexpr uint8_t LCD_COLS                  = 16;
+    constexpr uint8_t LCD_ROWS                  = 2;
+    constexpr unsigned long LCD_REFRESH_MS      = 1000UL;
+    constexpr char NTP_SERVER[]                 = "pool.ntp.org";
+    constexpr long GMT_OFFSET_SEC               = 7L * 3600L; // UTC+7 (Vietnam)
+    constexpr int DAYLIGHT_OFFSET_SEC           = 0;
 
-static const char* ntpServer = "pool.ntp.org";
-static const long  gmtOffset_sec = 7 * 3600; // Múi giờ Việt Nam (UTC+7)
-static const int   daylightOffset_sec = 0;
+    LiquidCrystal_I2C lcd(LCD_I2C_ADDR, LCD_COLS, LCD_ROWS);
+    unsigned long lastLcdUpdateMs = 0;
 
-static unsigned long lastLcdUpdate = 0;
-static const unsigned long lcdInterval = 1000; // Cập nhật màn hình mỗi giây
+    void printPaddedLine(uint8_t row, const char *text)
+    {
+        lcd.setCursor(0, row);
+        size_t i = 0;
+        for (; i < LCD_COLS && text[i] != '\0'; i++)
+        {
+            lcd.print(text[i]);
+        }
+        for (; i < LCD_COLS; i++)
+        {
+            lcd.print(' ');
+        }
+    }
+} // namespace
 
 void initLCD()
 {
-    // Khởi tạo LCD
     lcd.init();
     lcd.backlight();
-    lcd.setCursor(0, 0);
-    lcd.print("System Booting..");
+    printPaddedLine(0, "System Booting..");
 
-    // Bắt đầu quá trình đồng bộ thời gian NTP (Yêu cầu đã kết nối WiFi trước đó)
-    configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
-    
-    Serial.println("LCD Initialized & NTP Configured");
-    
-    delay(1000);
+    configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, NTP_SERVER);
+    Serial.printf("[LCD] Initialized (I2C addr=0x%02X) & NTP configured\n", LCD_I2C_ADDR);
+
+    delay(500);
     lcd.clear();
 }
 
 void lcdLoop()
 {
-    unsigned long currentMillis = millis();
-    if (currentMillis - lastLcdUpdate >= lcdInterval)
+    const unsigned long now = millis();
+    if (now - lastLcdUpdateMs < LCD_REFRESH_MS)
     {
-        lastLcdUpdate = currentMillis;
-
-        // ----- DÒNG 1: Hiển thị Ngày Giờ -----
-        struct tm timeinfo;
-        // getLocalTime() trả về true nếu lấy được thời gian
-        if (getLocalTime(&timeinfo, 10)) 
-        {
-            char timeString[17];
-            // Format: DD/MM/YY HH:MM (Vd: 14/06/26 19:30)
-            snprintf(timeString, sizeof(timeString), "%02d/%02d/%02d %02d:%02d", 
-                    timeinfo.tm_mday, timeinfo.tm_mon + 1, timeinfo.tm_year % 100,
-                    timeinfo.tm_hour, timeinfo.tm_min);
-            
-            lcd.setCursor(0, 0);
-            lcd.print(timeString);
-            // Ghi đè khoảng trắng nếu chuỗi ngắn hơn 16 để tránh lỗi hiển thị đè chữ cũ
-            for (int i = strlen(timeString); i < 16; i++) lcd.print(" ");
-        }
-        else
-        {
-            lcd.setCursor(0, 0);
-            lcd.print("Syncing Time... ");
-        }
-
-        // ----- DÒNG 2: Hiển thị Nhiệt độ & Độ ẩm -----
-        float t = getTemperature();
-        float h = getHumidity();
-        char sensorStr[17];
-        
-        if (t > 0 || h > 0) 
-        {
-            // Format: T:30.0C H:65.0%
-            snprintf(sensorStr, sizeof(sensorStr), "T:%.1fC H:%.1f%%", t, h);
-        }
-        else
-        {
-            snprintf(sensorStr, sizeof(sensorStr), "Reading DHT...  ");
-        }
-        
-        lcd.setCursor(0, 1);
-        lcd.print(sensorStr);
-        for (int i = strlen(sensorStr); i < 16; i++) lcd.print(" ");
+        return;
     }
+    lastLcdUpdateMs = now;
+
+    // Row 0: Local Date & Time (DD/MM/YY HH:MM)
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo, 10))
+    {
+        char timeBuf[32];
+        snprintf(timeBuf, sizeof(timeBuf), "%02u/%02u/%02u %02u:%02u",
+                 static_cast<unsigned>(timeinfo.tm_mday % 100),
+                 static_cast<unsigned>((timeinfo.tm_mon + 1) % 100),
+                 static_cast<unsigned>(timeinfo.tm_year % 100),
+                 static_cast<unsigned>(timeinfo.tm_hour % 100),
+                 static_cast<unsigned>(timeinfo.tm_min % 100));
+        printPaddedLine(0, timeBuf);
+    }
+    else
+    {
+        printPaddedLine(0, "Syncing Time...");
+    }
+
+    // Row 1: Temperature & Humidity from DHT11
+    const float t = getTemperature();
+    const float h = getHumidity();
+    char sensorBuf[32];
+
+    if (t > 0.0f || h > 0.0f)
+    {
+        snprintf(sensorBuf, sizeof(sensorBuf), "T:%.1fC H:%.1f%%", t, h);
+    }
+    else
+    {
+        snprintf(sensorBuf, sizeof(sensorBuf), "Reading DHT...");
+    }
+
+    printPaddedLine(1, sensorBuf);
 }

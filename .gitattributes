@@ -1,0 +1,4 @@
+docs/* linguist-documentation
+README.md linguist-documentation
+homeassistant/** linguist-vendored
+mosquitto/** linguist-vendored

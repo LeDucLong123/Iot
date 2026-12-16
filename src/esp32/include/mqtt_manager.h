@@ -1,7 +1,5 @@
 #pragma once
 
-#include <PubSubClient.h>
-
 void setupMQTT();
 void mqttLoop();
 
@@ -18,6 +16,3 @@ void publishWindowState(const char *state);
 void publishBathroomLightState(bool state);
 void publishEarthquakeState(bool isQuake);
 void publishGasState(bool isLeaking);
-
-
-

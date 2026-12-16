@@ -5,21 +5,26 @@
 #include "mqtt_manager.h"
 #include "i2c_master_manager.h"
 
-static bool raining = false;
-static bool windowOpen = false;
-static unsigned long lastRainCheckTime = 0;
-static const unsigned long rainCheckInterval = 500; // Kiểm tra cảm biến mưa mỗi 500ms
+namespace
+{
+    constexpr unsigned long RAIN_POLL_INTERVAL_MS   = 500UL;
+    constexpr unsigned long DRY_AUTO_RELEASE_DELAY  = 5000UL;
 
-static bool waitingToAutoOpen = false;
-static unsigned long dryStartTime = 0;
-static const unsigned long autoOpenDelay = 5000; // Đợi 5 giây sau khi hết mưa mới mở chắn
+    bool raining = false;
+    bool shieldActive = false;
+    unsigned long lastRainCheckMs = 0;
+
+    bool waitingToReleaseShield = false;
+    unsigned long dryStartTimeMs = 0;
+} // namespace
 
 void initRain()
 {
     pinMode(RAIN_SENSOR_PIN, INPUT);
-    // Đọc trạng thái mưa ban đầu (cảm biến tích cực mức THẤP - LOW khi có nước)
+    // LM393 DO outputs LOW when moisture is detected
     raining = (digitalRead(RAIN_SENSOR_PIN) == LOW);
-    Serial.printf("Rain sensor initialized. Initial state: %s\n", raining ? "Raining" : "Dry");
+    Serial.printf("[Rain] Sensor initialized (GPIO=%u, initial=%s)\n",
+                  RAIN_SENSOR_PIN, raining ? "RAINING" : "DRY");
 }
 
 bool isRaining()
@@ -29,86 +34,74 @@ bool isRaining()
 
 bool getWindowOpenState()
 {
-    return windowOpen;
+    return shieldActive;
 }
 
-void setWindowOpenState(bool open)
+void setWindowOpenState(bool active)
 {
-    // open = true: Bật tấm chắn (che mưa)
-    // open = false: Tắt tấm chắn (mở ra cho thoáng)
-
-    if (!open && raining)
+    // Safety interlock: block deactivating the rain shield while rain is still detected
+    if (!active && raining)
     {
-        Serial.println("[Rain Manager] Warning: Cannot deactivate shield while it is raining!");
-        publishWindowState("OPEN"); // Trả lại trạng thái BẬT trên HA
+        Serial.println("[Rain] Safety lock: cannot deactivate rain shield while raining");
+        publishWindowState("OPEN");
         return;
     }
 
-    if (windowOpen != open)
+    if (shieldActive != active)
     {
-        windowOpen = open;
-        Serial.print("Shield state changed to: ");
-        Serial.println(open ? "ACTIVE (0 deg)" : "INACTIVE (90 deg)");
+        shieldActive = active;
+        const uint8_t targetAngle =
+            active ? WINDOW_ANGLE_SHIELD_ACTIVE : WINDOW_ANGLE_SHIELD_INACTIVE;
 
-        // Gửi lệnh I2C điều khiển Servo cửa sổ sang Arduino Uno
-        // (Đảo ngược góc: OPEN (không chắn) = 0 độ, CLOSE (chắn mưa) = 90 độ)
-        sendI2CCommand(I2C_CMD_WINDOW, open ? 0 : 90);
+        Serial.printf("[Rain] Shield state -> %s (servo=%u deg)\n",
+                      active ? "ACTIVE" : "INACTIVE", targetAngle);
 
-        // Phản hồi trạng thái lên Home Assistant
-        publishWindowState(open ? "OPEN" : "CLOSE");
+        sendI2CCommand(I2C_CMD_WINDOW_SERVO, targetAngle);
+        publishWindowState(active ? "OPEN" : "CLOSE");
     }
 }
 
 void rainLoop()
 {
-    unsigned long currentMillis = millis();
-    if (currentMillis - lastRainCheckTime >= rainCheckInterval)
+    const unsigned long now = millis();
+    if (now - lastRainCheckMs < RAIN_POLL_INTERVAL_MS)
     {
-        lastRainCheckTime = currentMillis;
+        return;
+    }
+    lastRainCheckMs = now;
 
-        // Đọc giá trị số từ DO của cảm biến mưa (càng nhiều nước điện áp ra càng thấp -> LOW)
-        bool isNowRaining = (digitalRead(RAIN_SENSOR_PIN) == LOW);
+    const bool isNowRaining = (digitalRead(RAIN_SENSOR_PIN) == LOW);
 
-        if (isNowRaining != raining)
+    if (isNowRaining != raining)
+    {
+        raining = isNowRaining;
+        Serial.printf("[Rain] State changed -> %s\n", raining ? "RAINING" : "DRY");
+        publishRainState(raining);
+
+        if (raining)
         {
-            raining = isNowRaining;
-            Serial.printf("[Rain Manager] Rain state changed. Is Raining: %s\n", raining ? "YES" : "NO");
-
-            // Publish trạng thái mưa lên MQTT
-            publishRainState(raining);
-
-            if (raining)
+            waitingToReleaseShield = false;
+            if (!shieldActive)
             {
-                waitingToAutoOpen = false; // Hủy lệnh tự mở nếu bỗng nhiên mưa lại
-                // Trời mưa -> Bật tấm chắn (Mức TRUE)
-                if (!windowOpen)
-                {
-                    Serial.println("[Rain Manager] Rain detected! Shielding ON...");
-                    setWindowOpenState(true);
-                }
-            }
-            else
-            {
-                // Hết mưa -> Bắt đầu đếm ngược thời gian để tắt tấm chắn
-                waitingToAutoOpen = true;
-                dryStartTime = currentMillis;
-                Serial.println("[Rain Manager] Rain stopped. Waiting 5 seconds before removing shield...");
+                Serial.println("[Rain] Rain detected -> activating rain shield");
+                setWindowOpenState(true);
             }
         }
-
-        // Kiểm tra xem đã hết thời gian chờ (5 giây) để tự tắt chắn chưa
-        if (!raining && waitingToAutoOpen)
+        else
         {
-            if (currentMillis - dryStartTime >= autoOpenDelay)
-            {
-                waitingToAutoOpen = false;
-                // Chỉ tắt chắn nếu như hiện tại đang bật (nếu user tự tắt rồi thì thôi)
-                if (windowOpen)
-                {
-                    Serial.println("[Rain Manager] 5 seconds passed! Removing shield...");
-                    setWindowOpenState(false);
-                }
-            }
+            waitingToReleaseShield = true;
+            dryStartTimeMs = now;
+            Serial.println("[Rain] Rain stopped -> waiting 5s before releasing shield");
+        }
+    }
+
+    if (!raining && waitingToReleaseShield && (now - dryStartTimeMs >= DRY_AUTO_RELEASE_DELAY))
+    {
+        waitingToReleaseShield = false;
+        if (shieldActive)
+        {
+            Serial.println("[Rain] Dry delay elapsed -> releasing shield");
+            setWindowOpenState(false);
         }
     }
 }

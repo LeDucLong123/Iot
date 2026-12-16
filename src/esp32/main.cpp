@@ -1,5 +1,6 @@
 #include <Arduino.h>
 
+#include "config.h"
 #include "wifi_manager.h"
 #include "mqtt_manager.h"
 #include "led_controller.h"
@@ -12,23 +13,28 @@
 #include "earthquake_manager.h"
 #include "gas_manager.h"
 
-// Biến quản lý còi chung
-#define BUZZER_PIN 33
-void updateBuzzer()
+namespace
 {
-    // Còi kêu khi có Động đất HOẶC rò rỉ Gas
-    bool shouldBuzz = isQuakingState() || isGasLeakingState();
-    digitalWrite(BUZZER_PIN, shouldBuzz ? HIGH : LOW);
-}
+    void initBuzzer()
+    {
+        pinMode(BUZZER_PIN, OUTPUT);
+        digitalWrite(BUZZER_PIN, LOW);
+    }
 
-
-
+    // Shared active buzzer triggers whenever either earthquake OR gas hazard is active
+    void updateBuzzer()
+    {
+        const bool shouldBuzz = isQuakingState() || isGasLeakingState();
+        digitalWrite(BUZZER_PIN, shouldBuzz ? HIGH : LOW);
+    }
+} // namespace
 
 void setup()
 {
     Serial.begin(115200);
 
     initLeds();
+    initBuzzer();
     initI2CMaster();
     initRfidServo();
     initDHT();
@@ -39,7 +45,7 @@ void setup()
 
     connectWifi();
 
-    // Khởi tạo LCD sau khi kết nối WiFi để lấy giờ NTP
+    // Initialize LCD and configure NTP time sync after WiFi setup
     initLCD();
 
     setupMQTT();
@@ -47,6 +53,7 @@ void setup()
 
 void loop()
 {
+    wifiLoop();
     mqttLoop();
     rfidServoLoop();
     dhtLoop();
@@ -55,7 +62,5 @@ void loop()
     radarLoop();
     earthquakeLoop();
     gasLoop();
-
-    // Cập nhật trạng thái còi báo động
     updateBuzzer();
 }

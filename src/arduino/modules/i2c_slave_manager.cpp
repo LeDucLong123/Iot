@@ -2,193 +2,213 @@
 #include <Wire.h>
 #include <Servo.h>
 
+#include "i2c_protocol.h"
 #include "i2c_slave_manager.h"
 
-// Định nghĩa các chân trên Arduino Uno
-#define PIN_LED_PHONG_KHACH 7
-#define PIN_LED_RFID_GREEN 8
-#define PIN_LED_RFID_RED 9
-#define PIN_SERVO 12
-#define PIN_LED_BEP 6
-#define PIN_LED_PHONG_NGU 5
-#define PIN_LED_NHA_VE_SINH 4
-#define PIN_SERVO_WINDOW 11
-
-
-
-static Servo doorServo;
-static Servo windowServo;
-
-// Biến volatile dùng trong ngắt I2C
-static volatile uint8_t nextCmd = 0;
-static volatile uint8_t nextData = 0;
-static volatile bool hasNewCommand = false;
-
-// Hàm ISR khi nhận dữ liệu từ Master
-void receiveEvent(int howMany)
+namespace
 {
-    if (howMany >= 2)
+    constexpr uint8_t I2C_QUEUE_CAPACITY            = 16; // Power of 2 for fast ring wrapping
+    constexpr unsigned long LED_RED_DURATION_MS     = 3000UL;
+    constexpr unsigned long RFID_BUZZER_DURATION_MS = 1000UL;
+
+    struct I2CPacket
     {
-        nextCmd = Wire.read();
-        nextData = Wire.read();
-        hasNewCommand = true;
-    }
-    // Đọc bỏ các byte dư thừa nếu có
-    while (Wire.available())
+        uint8_t cmd;
+        uint8_t data;
+    };
+
+    // Interrupt-safe single-producer (ISR) / single-consumer (loop) FIFO ring buffer
+    volatile I2CPacket rxQueue[I2C_QUEUE_CAPACITY];
+    volatile uint8_t rxHead = 0;
+    volatile uint8_t rxTail = 0;
+
+    Servo doorServo;
+    Servo windowServo;
+
+    bool ledRedActive = false;
+    unsigned long ledRedStartMs = 0;
+
+    bool buzzerActive = false;
+    unsigned long buzzerStartMs = 0;
+
+    void receiveEvent(int howMany)
     {
-        Wire.read();
+        if (howMany >= 2)
+        {
+            const uint8_t cmd  = static_cast<uint8_t>(Wire.read());
+            const uint8_t data = static_cast<uint8_t>(Wire.read());
+
+            const uint8_t nextHead = static_cast<uint8_t>((rxHead + 1U) & (I2C_QUEUE_CAPACITY - 1U));
+            if (nextHead != rxTail)
+            {
+                rxQueue[rxHead].cmd  = cmd;
+                rxQueue[rxHead].data = data;
+                rxHead = nextHead;
+            }
+        }
+
+        // Flush any remaining unread bytes on the bus
+        while (Wire.available() > 0)
+        {
+            Wire.read();
+        }
     }
-}
+
+    bool dequeueCommand(I2CPacket &outPacket)
+    {
+        bool hasPacket = false;
+
+        noInterrupts();
+        if (rxTail != rxHead)
+        {
+            outPacket.cmd  = rxQueue[rxTail].cmd;
+            outPacket.data = rxQueue[rxTail].data;
+            rxTail = static_cast<uint8_t>((rxTail + 1U) & (I2C_QUEUE_CAPACITY - 1U));
+            hasPacket = true;
+        }
+        interrupts();
+
+        return hasPacket;
+    }
+
+    void handleCommand(uint8_t cmd, uint8_t data)
+    {
+        Serial.print(F("[I2C] RX cmd=0x"));
+        Serial.print(cmd, HEX);
+        Serial.print(F(" data="));
+        Serial.println(data);
+
+        switch (cmd)
+        {
+        case I2C_CMD_DOOR_SERVO:
+            if (data == DOOR_ANGLE_OPEN)
+            {
+                doorServo.write(DOOR_ANGLE_OPEN);
+                digitalWrite(PIN_LED_RFID_GREEN, HIGH);
+                Serial.println(F("[Door] Open (90 deg), Green LED ON"));
+            }
+            else if (data == DOOR_ANGLE_CLOSED)
+            {
+                doorServo.write(DOOR_ANGLE_CLOSED);
+                digitalWrite(PIN_LED_RFID_GREEN, LOW);
+                Serial.println(F("[Door] Closed (0 deg), Green LED OFF"));
+            }
+            break;
+
+        case I2C_CMD_RFID_DENIED:
+            if (data == ACTUATOR_ON)
+            {
+                const unsigned long now = millis();
+                digitalWrite(PIN_LED_RFID_RED, HIGH);
+                ledRedActive = true;
+                ledRedStartMs = now;
+
+                digitalWrite(PIN_RFID_BUZZER, HIGH);
+                buzzerActive = true;
+                buzzerStartMs = now;
+
+                Serial.println(F("[RFID] Unauthorized -> Red LED & Buzzer ON"));
+            }
+            break;
+
+        case I2C_CMD_LIVING_ROOM_LED:
+            digitalWrite(PIN_LED_PHONG_KHACH, data == ACTUATOR_ON ? HIGH : LOW);
+            Serial.println(data == ACTUATOR_ON ? F("[LED] Living Room ON") : F("[LED] Living Room OFF"));
+            break;
+
+        case I2C_CMD_KITCHEN_LED:
+            digitalWrite(PIN_LED_BEP, data == ACTUATOR_ON ? HIGH : LOW);
+            Serial.println(data == ACTUATOR_ON ? F("[LED] Kitchen ON") : F("[LED] Kitchen OFF"));
+            break;
+
+        case I2C_CMD_BEDROOM_LED:
+            digitalWrite(PIN_LED_PHONG_NGU, data == ACTUATOR_ON ? HIGH : LOW);
+            Serial.println(data == ACTUATOR_ON ? F("[LED] Bedroom ON") : F("[LED] Bedroom OFF"));
+            break;
+
+        case I2C_CMD_BATHROOM_LED:
+            digitalWrite(PIN_LED_NHA_VE_SINH, data == ACTUATOR_ON ? HIGH : LOW);
+            Serial.println(data == ACTUATOR_ON ? F("[LED] Bathroom ON") : F("[LED] Bathroom OFF"));
+            break;
+
+        case I2C_CMD_WINDOW_SERVO:
+        {
+            const uint8_t angle = (data <= 180U) ? data : 180U;
+            windowServo.write(angle);
+            Serial.print(F("[Window] Servo -> "));
+            Serial.print(angle);
+            Serial.println(F(" deg"));
+            break;
+        }
+
+        default:
+            Serial.print(F("[I2C] Unknown cmd=0x"));
+            Serial.println(cmd, HEX);
+            break;
+        }
+    }
+} // namespace
 
 void initI2CSlave()
 {
-    // Cấu hình chân output
-    pinMode(PIN_LED_PHONG_KHACH, OUTPUT);
-    pinMode(PIN_LED_RFID_GREEN, OUTPUT);
-    pinMode(PIN_LED_RFID_RED, OUTPUT);
-    pinMode(PIN_LED_BEP, OUTPUT);
-    pinMode(PIN_LED_PHONG_NGU, OUTPUT);
-    pinMode(PIN_LED_NHA_VE_SINH, OUTPUT);
+    const uint8_t outputPins[] = {
+        PIN_LED_NHA_VE_SINH,
+        PIN_LED_PHONG_NGU,
+        PIN_LED_BEP,
+        PIN_LED_PHONG_KHACH,
+        PIN_LED_RFID_GREEN,
+        PIN_LED_RFID_RED,
+        PIN_RFID_BUZZER,
+    };
 
-    digitalWrite(PIN_LED_PHONG_KHACH, LOW);
-    digitalWrite(PIN_LED_RFID_GREEN, LOW);
-    digitalWrite(PIN_LED_RFID_RED, LOW);
-    digitalWrite(PIN_LED_BEP, LOW);
-    digitalWrite(PIN_LED_PHONG_NGU, LOW);
-    digitalWrite(PIN_LED_NHA_VE_SINH, LOW);
+    for (uint8_t pin : outputPins)
+    {
+        pinMode(pin, OUTPUT);
+        digitalWrite(pin, LOW);
+    }
 
-    // Khởi tạo Servo
-    doorServo.attach(PIN_SERVO);
-    doorServo.write(0); // Khóa ban đầu
+    doorServo.attach(PIN_SERVO_DOOR);
+    doorServo.write(DOOR_ANGLE_CLOSED);
 
     windowServo.attach(PIN_SERVO_WINDOW);
-    windowServo.write(0); // Cửa sổ đóng ban đầu
+    windowServo.write(WINDOW_ANGLE_SHIELD_ACTIVE);
 
-    // Khởi tạo I2C Slave địa chỉ 0x08
-    Wire.begin(0x08);
+    Wire.begin(I2C_SLAVE_ADDR);
 
-    // Vô hiệu hóa điện trở kéo lên nội bộ 5V trên A4 (SDA) và A5 (SCL) để chạy áp 3.3V an toàn
+    // Disable AVR internal 5V pull-ups on A4/A5 so external 3.3V pull-ups match ESP32 safely
 #if defined(__AVR_ATmega328P__) || defined(__AVR_ATmega168__)
     pinMode(SDA, INPUT);
     pinMode(SCL, INPUT);
 #endif
 
-    // Đăng ký callback nhận gói tin từ I2C Master
     Wire.onReceive(receiveEvent);
 
     Serial.begin(9600);
-    Serial.println("Arduino Uno I2C Slave initialized on address 0x08");
+    Serial.print(F("[I2C] Arduino Uno Slave ready at address 0x0"));
+    Serial.println(I2C_SLAVE_ADDR, HEX);
 }
 
 void i2cSlaveLoop()
 {
-    static bool ledRedActive = false;
-    static unsigned long ledRedTime = 0;
-    const unsigned long ledRedDuration = 3000; // 3 giây tự động tắt LED đỏ
-
-    static bool buzzerActive = false;
-    static unsigned long buzzerTime = 0;
-    const unsigned long buzzerDuration = 1000; // 1 giây tự động tắt còi
-
-    // Xử lý lệnh mới từ ngắt I2C
-    if (hasNewCommand)
+    I2CPacket packet;
+    while (dequeueCommand(packet))
     {
-        // Copy dữ liệu trong vùng tranh chấp (Critical Section)
-        noInterrupts();
-        uint8_t cmd = nextCmd;
-        uint8_t data = nextData;
-        hasNewCommand = false;
-        interrupts();
-
-        Serial.print("Received I2C Command: 0x");
-        Serial.print(cmd, HEX);
-        Serial.print(" | Data: ");
-        Serial.println(data);
-
-        switch (cmd)
-        {
-        case 0x01: // Lệnh điều khiển Servo chốt cửa & LED Xanh
-            if (data == 90)
-            {
-                doorServo.write(90);
-                digitalWrite(PIN_LED_RFID_GREEN, HIGH);
-                Serial.println("Servo rotated 90 degrees (Open), LED Green ON");
-            }
-            else if (data == 0)
-            {
-                doorServo.write(0);
-                digitalWrite(PIN_LED_RFID_GREEN, LOW);
-                Serial.println("Servo rotated 0 degrees (Close), LED Green OFF");
-            }
-            break;
-
-        case 0x02: // Lệnh nháy LED Đỏ báo thẻ sai & kêu còi
-            if (data == 1)
-            {
-                digitalWrite(PIN_LED_RFID_RED, HIGH);
-                ledRedActive = true;
-                ledRedTime = millis();
-
-                // Bật còi báo quẹt thẻ sai (nối chân D6)
-                digitalWrite(PIN_LED_BEP, HIGH); 
-                buzzerActive = true;
-                buzzerTime = millis();
-                
-                Serial.println("LED Red & Buzzer ON for unauthorized card");
-            }
-            break;
-
-        case 0x03: // Lệnh điều khiển LED Phòng Khách
-            digitalWrite(PIN_LED_PHONG_KHACH, data == 1 ? HIGH : LOW);
-            Serial.print("Living Room LED turned ");
-            Serial.println(data == 1 ? "ON" : "OFF");
-            break;
-
-        case 0x06: // Lệnh điều khiển Đèn Bếp
-            digitalWrite(PIN_LED_BEP, data == 1 ? HIGH : LOW);
-            Serial.print("Kitchen LED turned ");
-            Serial.println(data == 1 ? "ON" : "OFF");
-            break;
-
-        case 0x07: // Lệnh điều khiển Đèn Phòng Ngủ
-            digitalWrite(PIN_LED_PHONG_NGU, data == 1 ? HIGH : LOW);
-            Serial.print("Bedroom LED turned ");
-            Serial.println(data == 1 ? "ON" : "OFF");
-            break;
-
-        case 0x08: // Lệnh điều khiển Đèn Nhà Vệ Sinh
-            digitalWrite(PIN_LED_NHA_VE_SINH, data == 1 ? HIGH : LOW);
-            Serial.print("Bathroom LED turned ");
-            Serial.println(data == 1 ? "ON" : "OFF");
-            break;
-
-        case 0x05: // Lệnh điều khiển Servo cửa sổ
-            windowServo.write(data);
-            Serial.print("Window Servo rotated to ");
-            Serial.print(data);
-            Serial.println(" degrees");
-            break;
-
-        default:
-            Serial.print("Unknown command: 0x");
-            Serial.println(cmd, HEX);
-            break;
-        }
+        handleCommand(packet.cmd, packet.data);
     }
 
-    // Tự động tắt LED đỏ sau 3 giây
-    if (ledRedActive && (millis() - ledRedTime >= ledRedDuration))
+    const unsigned long now = millis();
+
+    if (ledRedActive && (now - ledRedStartMs >= LED_RED_DURATION_MS))
     {
         digitalWrite(PIN_LED_RFID_RED, LOW);
         ledRedActive = false;
-        Serial.println("LED Red auto-turned OFF");
+        Serial.println(F("[RFID] Red LED auto OFF"));
     }
 
-    // Tự động tắt còi sau 1 giây
-    if (buzzerActive && (millis() - buzzerTime >= buzzerDuration))
+    if (buzzerActive && (now - buzzerStartMs >= RFID_BUZZER_DURATION_MS))
     {
-        digitalWrite(PIN_LED_BEP, LOW);
+        digitalWrite(PIN_RFID_BUZZER, LOW);
         buzzerActive = false;
-        Serial.println("Buzzer auto-turned OFF");
+        Serial.println(F("[RFID] Error Buzzer auto OFF"));
     }
 }

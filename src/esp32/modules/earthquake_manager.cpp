@@ -1,54 +1,45 @@
 #include <Arduino.h>
+
+#include "config.h"
 #include "earthquake_manager.h"
 #include "mqtt_manager.h"
 
-#define VIBRATION_SENSOR_PIN 32
-#define BUZZER_PIN 33
+namespace
+{
+    constexpr unsigned long ALERT_HOLD_DURATION_MS = 5000UL;
 
-static bool isQuaking = false;
-static unsigned long quakeStartTime = 0;
-static const unsigned long buzzerDuration = 5000; // Còi hú 5 giây
+    bool quaking = false;
+    unsigned long lastVibrationMs = 0;
+} // namespace
 
 void initEarthquake()
 {
     pinMode(VIBRATION_SENSOR_PIN, INPUT);
-    pinMode(BUZZER_PIN, OUTPUT);
-    digitalWrite(BUZZER_PIN, LOW); // Tắt còi ban đầu
-    Serial.println("Earthquake Manager Initialized. Vibration=32, Buzzer=33");
+    Serial.printf("[Earthquake] Vibration sensor initialized (GPIO=%u)\n", VIBRATION_SENSOR_PIN);
 }
 
 void earthquakeLoop()
 {
-    // Đọc trạng thái cảm biến rung. (SW-420 thường xuất mức HIGH khi có rung).
-    bool vibrationDetected = (digitalRead(VIBRATION_SENSOR_PIN) == HIGH);
-
-    if (vibrationDetected)
+    // SW-420 vibration module outputs HIGH when vibration exceeds threshold
+    if (digitalRead(VIBRATION_SENSOR_PIN) == HIGH)
     {
-        if (!isQuaking)
+        if (!quaking)
         {
-            isQuaking = true;
-            Serial.println("[Earthquake] Vibration detected! Earthquake Alert!");
+            quaking = true;
+            Serial.println("[Earthquake] Vibration detected -> alert ON");
             publishEarthquakeState(true);
         }
-        // Liên tục cập nhật thời gian rung lắc
-        quakeStartTime = millis(); 
+        lastVibrationMs = millis();
     }
-    else
+    else if (quaking && (millis() - lastVibrationMs >= ALERT_HOLD_DURATION_MS))
     {
-        if (isQuaking)
-        {
-            // Nếu đã hết thời gian rung, chờ 5 giây mới hết cảnh báo
-            if (millis() - quakeStartTime >= buzzerDuration)
-            {
-                isQuaking = false;
-                Serial.println("[Earthquake] Vibration stopped. Alert cleared.");
-                publishEarthquakeState(false);
-            }
-        }
+        quaking = false;
+        Serial.println("[Earthquake] Vibration cleared -> alert OFF");
+        publishEarthquakeState(false);
     }
 }
 
 bool isQuakingState()
 {
-    return isQuaking;
+    return quaking;
 }

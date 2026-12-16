@@ -11,5 +11,5 @@ void initLeds()
 
 void setLed1(bool state)
 {
-    digitalWrite(LED1_PIN, state);
+    digitalWrite(LED1_PIN, state ? HIGH : LOW);
 }

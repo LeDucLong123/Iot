@@ -1,84 +1,76 @@
 #include <Arduino.h>
-#include "radar_manager.h"
+
 #include "config.h"
+#include "radar_manager.h"
 #include "i2c_master_manager.h"
 #include "mqtt_manager.h"
 
-#define TRIG_PIN 25
-#define ECHO_PIN 26
+namespace
+{
+    constexpr unsigned long RADAR_POLL_INTERVAL_MS   = 500UL;
+    constexpr unsigned long LIGHT_AUTO_OFF_DELAY_MS  = 5000UL;
+    constexpr unsigned long ECHO_TIMEOUT_US          = 30000UL; // ~5 m max range
+    constexpr float PRESENCE_THRESHOLD_CM            = 10.0f;
+    constexpr float SOUND_SPEED_CM_PER_US            = 0.0343f;
 
-static unsigned long lastRadarCheck = 0;
-static const unsigned long radarInterval = 500; // Kiểm tra mỗi 500ms
-
-static bool isBathroomOccupied = false;
-static unsigned long unoccupiedStartTime = 0;
-static const unsigned long turnOffDelay = 5000; // Độ trễ 5 giây trước khi tắt đèn
+    unsigned long lastRadarCheckMs = 0;
+    bool bathroomOccupied = false;
+    unsigned long unoccupiedStartMs = 0;
+} // namespace
 
 void initRadar()
 {
-    pinMode(TRIG_PIN, OUTPUT);
-    pinMode(ECHO_PIN, INPUT);
-    Serial.println("Radar HC-SR04 Initialized on Trig=25, Echo=26");
+    pinMode(RADAR_TRIG_PIN, OUTPUT);
+    pinMode(RADAR_ECHO_PIN, INPUT);
+    digitalWrite(RADAR_TRIG_PIN, LOW);
+    Serial.printf("[Radar] HC-SR04 initialized (TRIG=%u, ECHO=%u)\n",
+                  RADAR_TRIG_PIN, RADAR_ECHO_PIN);
 }
 
 void radarLoop()
 {
-    unsigned long currentMillis = millis();
-    if (currentMillis - lastRadarCheck >= radarInterval)
+    const unsigned long now = millis();
+    if (now - lastRadarCheckMs < RADAR_POLL_INTERVAL_MS)
     {
-        lastRadarCheck = currentMillis;
+        return;
+    }
+    lastRadarCheckMs = now;
 
-        // Phát xung siêu âm
-        digitalWrite(TRIG_PIN, LOW);
-        delayMicroseconds(2);
-        digitalWrite(TRIG_PIN, HIGH);
-        delayMicroseconds(10);
-        digitalWrite(TRIG_PIN, LOW);
+    // Emit 10 us ultrasonic trigger pulse
+    digitalWrite(RADAR_TRIG_PIN, LOW);
+    delayMicroseconds(2);
+    digitalWrite(RADAR_TRIG_PIN, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(RADAR_TRIG_PIN, LOW);
 
-        // Đọc thời gian phản hồi của xung (timeout 30ms ~ 5 mét)
-        long duration = pulseIn(ECHO_PIN, HIGH, 30000);
+    const unsigned long durationUs = pulseIn(RADAR_ECHO_PIN, HIGH, ECHO_TIMEOUT_US);
+    const float distanceCm = (static_cast<float>(durationUs) * 0.5f) * SOUND_SPEED_CM_PER_US;
+    const bool personDetected = (durationUs > 0 && distanceCm < PRESENCE_THRESHOLD_CM);
 
-        // Tính khoảng cách (cm). Tốc độ âm thanh = 0.0343 cm/us
-        float distance = (duration / 2.0) * 0.0343;
-
-        bool personDetected = false;
-
-        if (duration > 0 && distance < 10.0) 
+    if (personDetected)
+    {
+        if (!bathroomOccupied)
         {
-            personDetected = true;
+            bathroomOccupied = true;
+            Serial.printf("[Radar] Presence detected (%.1f cm) -> bathroom light ON\n", distanceCm);
+            sendI2CCommand(I2C_CMD_BATHROOM_LED, ACTUATOR_ON);
+            publishBathroomLightState(true);
         }
-
-        if (personDetected)
+        unoccupiedStartMs = 0;
+    }
+    else if (bathroomOccupied)
+    {
+        if (unoccupiedStartMs == 0)
         {
-            if (!isBathroomOccupied)
-            {
-                isBathroomOccupied = true;
-                Serial.printf("Radar: Person detected (%.1f cm). Turning ON bathroom light.\n", distance);
-                // Bật đèn qua I2C
-                sendI2CCommand(I2C_CMD_NHA_VE_SINH, 1);
-                // Báo cáo trạng thái lên MQTT
-                publishBathroomLightState(true);
-            }
-            unoccupiedStartTime = 0; // Reset bộ đếm tắt đèn
+            unoccupiedStartMs = now;
         }
-        else
+        else if (now - unoccupiedStartMs >= LIGHT_AUTO_OFF_DELAY_MS)
         {
-            if (isBathroomOccupied)
-            {
-                if (unoccupiedStartTime == 0)
-                {
-                    unoccupiedStartTime = currentMillis;
-                }
-                else if (currentMillis - unoccupiedStartTime >= turnOffDelay)
-                {
-                    isBathroomOccupied = false;
-                    Serial.println("Radar: Person left. Turning OFF bathroom light.");
-                    // Tắt đèn qua I2C
-                    sendI2CCommand(I2C_CMD_NHA_VE_SINH, 0);
-                    // Báo cáo trạng thái lên MQTT
-                    publishBathroomLightState(false);
-                }
-            }
+            bathroomOccupied = false;
+            unoccupiedStartMs = 0;
+            Serial.println("[Radar] No presence for 5s -> bathroom light OFF");
+            sendI2CCommand(I2C_CMD_BATHROOM_LED, ACTUATOR_OFF);
+            publishBathroomLightState(false);
         }
     }
 }

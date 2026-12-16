@@ -6,25 +6,26 @@
 
 void initI2CMaster()
 {
-    // Mở cổng I2C Master với SDA = GPIO 21 và SCL = GPIO 22
-    Wire.begin(21, 22);
-    Wire.setClock(5000); // 100 kHz
-    Serial.println("I2C Master initialized on SDA=21, SCL=22");
+    Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+    Wire.setClock(I2C_CLOCK_HZ);
+    Serial.printf("[I2C] Master initialized (SDA=%u, SCL=%u, clock=%lu Hz)\n",
+                  I2C_SDA_PIN, I2C_SCL_PIN, static_cast<unsigned long>(I2C_CLOCK_HZ));
 }
 
-void sendI2CCommand(uint8_t cmd, uint8_t data)
+bool sendI2CCommand(uint8_t cmd, uint8_t data)
 {
     Wire.beginTransmission(I2C_SLAVE_ADDR);
     Wire.write(cmd);
     Wire.write(data);
-    uint8_t error = Wire.endTransmission();
+    const uint8_t status = Wire.endTransmission();
 
-    if (error == 0)
+    if (status == 0)
     {
-        Serial.printf("[I2C] Sent command 0x%02X with data %d successfully\n", cmd, data);
+        Serial.printf("[I2C] TX addr=0x%02X cmd=0x%02X data=%u OK\n", I2C_SLAVE_ADDR, cmd, data);
+        return true;
     }
-    else
-    {
-        Serial.printf("[I2C] Failed to send command 0x%02X. Wire status: %d\n", cmd, error);
-    }
+
+    Serial.printf("[I2C] TX addr=0x%02X cmd=0x%02X failed (Wire error=%u)\n",
+                  I2C_SLAVE_ADDR, cmd, status);
+    return false;
 }

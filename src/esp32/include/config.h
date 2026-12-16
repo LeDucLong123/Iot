@@ -1,26 +1,39 @@
 #pragma once
 
-#define LED1_PIN 2
+#include <stdint.h>
+#include "i2c_protocol.h"
 
-// Cấu hình I2C
-#define I2C_SLAVE_ADDR 0x08
+// ============================================================================
+// ESP32 GPIO Pin Map
+// ============================================================================
 
-#define I2C_CMD_SERVO 0x01
-#define I2C_CMD_RFID_RED 0x02
-#define I2C_CMD_PHONG_KHACH 0x03
-#define I2C_CMD_WINDOW 0x05
-#define I2C_CMD_BEP 0x06
-#define I2C_CMD_PHONG_NGU 0x07
-#define I2C_CMD_NHA_VE_SINH 0x08
+// On-board / status LED
+static constexpr uint8_t LED1_PIN = 2;
 
-#define DHT_PIN 15
+// I2C Bus (shared between Arduino Uno Slave 0x08 and LCD1602 0x27)
+static constexpr uint8_t I2C_SDA_PIN  = 21;
+static constexpr uint8_t I2C_SCL_PIN  = 22;
+static constexpr uint8_t LCD_I2C_ADDR = 0x27;
+
+// RFID MFRC522 (SPI: SCK=18, MISO=19, MOSI=23)
+static constexpr uint8_t RFID_SDA_PIN = 5;
+static constexpr uint8_t RFID_RST_PIN = 14;
+
+// Environment & Automation Sensors / Actuators
+static constexpr uint8_t DHT_PIN              = 15;
+static constexpr uint8_t FAN_PIN              = 12;
+static constexpr uint8_t RAIN_SENSOR_PIN      = 27;
+static constexpr uint8_t RADAR_TRIG_PIN       = 25;
+static constexpr uint8_t RADAR_ECHO_PIN       = 26;
+static constexpr uint8_t VIBRATION_SENSOR_PIN = 32;
+static constexpr uint8_t GAS_SENSOR_PIN       = 4;
+static constexpr uint8_t BUZZER_PIN           = 33;
+
 #define DHT_TYPE DHT11
-#define FAN_PIN 12
-#define RAIN_SENSOR_PIN 27
-#define GAS_SENSOR_PIN 4
 
-#define RFID_SDA_PIN 5
-#define RFID_RST_PIN 14
+// ============================================================================
+// Network & Access Control Configuration (defined in config.cpp)
+// ============================================================================
 
 extern const char *WIFI_SSID;
 extern const char *WIFI_PASSWORD;
@@ -30,4 +43,3 @@ extern const int MQTT_PORT;
 
 extern const char *AUTHORIZED_UIDS[];
 extern const int AUTHORIZED_UIDS_COUNT;
-
